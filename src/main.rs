@@ -14,6 +14,7 @@ mod pages;
 mod settings;
 mod store;
 mod types;
+mod update;
 
 mod config {
     #![allow(dead_code)]
@@ -257,6 +258,7 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             #[allow(deprecated)]
             NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+            update::start();
             // With no uri on the command line, and no link from another
             // program (see open_urls), the first buffer loads the home page.
             if HOMEPENDING.take() {

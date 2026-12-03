@@ -27,6 +27,7 @@
 # bookmark_file = "~/.surfer/bookmarks"
 # readlater_file = "~/.surfer/readlater"
 # history_lookback = 90      # days of history to keep; 0 keeps all
+# update_check = true        # look for a new release once a day
 # history_file = "~/.surfer/history"
 
 # The user agent

@@ -15,6 +15,27 @@ plain files. It is written in Rust, on Cocoa and WKWebView through the
   your user only. A private buffer (Cmd-Shift-e) keeps nothing on disk.
 - Cmd-, shows all the keys.
 
+## Install
+
+Open Terminal (in Applications, Utilities), paste this line, and press
+Return:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/chrisaddy/surfer/main/install.sh | sh
+```
+
+The script puts surfer.app in /Applications. Open it from there, from
+Launchpad or with Spotlight. You need macOS 14 or later. On a Mac that is
+not Apple silicon, the script builds surfer from source (see below).
+
+surfer looks for a new version once a day. When there is one, it asks you,
+installs it and opens again; you do not need Terminal for that. To stop
+the check, put `update_check = false` in `~/.surfer/config.toml`.
+
+Options of the script: `--cli` also puts the `surfer` command in your
+path, `--source` builds from source, `--version v1.0.0` installs a given
+release.
+
 ## Build from source
 
 You need macOS 14 or later, Rust 1.85 or later (`cargo`) and the Xcode

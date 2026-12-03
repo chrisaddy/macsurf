@@ -74,6 +74,9 @@ pub const STRIP_PARAMS: &[&str] = &[
     "_hsenc", "_hsmi", "mkt_tok", "oly_anon_id", "oly_enc_id", "vero_id",
     "__s", "ref_src", "s_cid", "ncid",
 ];
+/// Once a day, at start, look for a new release of surfer and offer to
+/// install it.
+pub const UPDATE_CHECK: bool = true;
 /// History keeps the visits of this many days; 0 keeps all. surf removes
 /// older visits from HISTORYFILE when it starts.
 pub const HISTORY_LOOKBACK: u64 = 90;

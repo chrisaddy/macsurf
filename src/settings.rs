@@ -28,6 +28,7 @@ struct File {
     target_blank: Option<String>,
     https_upgrade: Option<bool>,
     history_lookback: Option<u64>,
+    update_check: Option<bool>,
     blocklists: Option<Vec<String>>,
     blocklist_days: Option<u64>,
     strip_params: Option<Vec<String>>,
@@ -70,6 +71,8 @@ pub struct Settings {
     pub https_upgrade: bool,
     /// History keeps the visits of this many days; 0 keeps all.
     pub history_lookback: u64,
+    /// Look for a new release once a day (see update.rs).
+    pub update_check: bool,
     /// Ad and tracker filter lists (see block.rs).
     pub blocklists: Vec<String>,
     pub blocklist_days: u64,
@@ -149,6 +152,7 @@ fn load() -> Settings {
         },
         https_upgrade: f.https_upgrade.unwrap_or(HTTPS_UPGRADE),
         history_lookback: f.history_lookback.unwrap_or(HISTORY_LOOKBACK),
+        update_check: f.update_check.unwrap_or(UPDATE_CHECK),
         blocklists: f.blocklists
             .unwrap_or_else(|| BLOCKLISTS.iter().map(|s| s.to_string()).collect()),
         blocklist_days: f.blocklist_days.unwrap_or(BLOCKLIST_DAYS),
