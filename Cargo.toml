@@ -1,6 +1,6 @@
 [package]
 name = "surfer"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "surfer: a fast, private, keyboard web browser for macOS, from suckless surf"
 license = "MIT"

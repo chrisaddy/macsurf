@@ -36,6 +36,24 @@ Options of the script: `--cli` also puts the `surfer` command in your
 path, `--source` builds from source, `--version v1.0.0` installs a given
 release.
 
+## Speed
+
+`bench/run.sh` loads 8 sites in surfer and in Google Chrome, cold (no
+cache), 3 times, and compares the medians. One run on an Apple silicon Mac
+(December 2026), as the geometric mean of Chrome / surfer over the sites:
+
+| Measure              | surfer, blocking on | surfer, blocking off |
+|----------------------|---------------------|----------------------|
+| First paint          | 1.9x faster         | 2.3x faster          |
+| Page ready (DOMContentLoaded) | 1.2x faster | 1.4x faster         |
+| Load event           | 1.2x faster         | 1.2x faster          |
+| Requests             | 31% fewer           | about the same       |
+
+On sites with many ads the difference is largest; Wikipedia is the
+exception, as its load event waits for a cross-site login check. The
+numbers change with the network and the sites; run the benchmark on your
+own Mac with `make && bench/run.sh`.
+
 ## Build from source
 
 You need macOS 14 or later, Rust 1.85 or later (`cargo`) and the Xcode
