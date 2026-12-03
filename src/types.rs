@@ -13,6 +13,7 @@ pub const MODMASK: Mods = SHIFT | CTRL | OPT | CMD;
 
 pub const KEY_ESCAPE: char = '\u{1b}';
 pub const KEY_F11: char = '\u{f70e}'; // NSF11FunctionKey
+pub const KEY_DELETE: char = '\u{7f}'; // the delete (backspace) key
 
 /// Mouse buttons, with the values of NSEvent.buttonNumber.
 pub const BTN_LEFT: isize = 0;
@@ -32,10 +33,14 @@ pub use Target::*;
 pub enum Prompt {
     Go,
     Find,
+    Search,
+    /// The go menu with the read-later list only.
+    Later,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
+    Block,
     DarkMode,
     Inspector,
     JavaScript,
@@ -44,9 +49,17 @@ pub enum Toggle {
     Style,
 }
 
+/// A page that surf makes itself (see pages.rs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Later,
+    Bookmarks,
+}
+
 #[derive(Clone, Copy)]
 pub enum Arg {
     None,
+    Page(Page),
     I(i32),
     Prompt(Prompt),
     Toggle(Toggle),
@@ -83,8 +96,15 @@ macro_rules! params {
         #[derive(Clone, Copy)]
         pub struct Config { $(pub $name: $t),* }
 
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, serde::Deserialize)]
+        #[serde(default, deny_unknown_fields)]
         pub struct Params { $(pub $name: Option<$t>),* }
+
+        impl Default for Params {
+            fn default() -> Self {
+                Params::NONE
+            }
+        }
 
         impl Params {
             pub const NONE: Params = Params { $($name: None),* };
@@ -111,12 +131,14 @@ params! {
     strict_tls: bool,
     style: bool,
     zoom_level: f64,
+    block: bool,
 }
 
 impl Toggle {
     /// The value of this parameter in c.
     pub fn get(self, c: &Config) -> bool {
         match self {
+            Toggle::Block => c.block,
             Toggle::DarkMode => c.dark_mode,
             Toggle::Inspector => c.inspector,
             Toggle::JavaScript => c.javascript,
@@ -129,6 +151,7 @@ impl Toggle {
     /// Sets this parameter in p.
     pub fn set(self, p: &mut Params, v: bool) {
         match self {
+            Toggle::Block => p.block = Some(v),
             Toggle::DarkMode => p.dark_mode = Some(v),
             Toggle::Inspector => p.inspector = Some(v),
             Toggle::JavaScript => p.javascript = Some(v),

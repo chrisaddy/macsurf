@@ -1,0 +1,67 @@
+# ~/.surfer/config.toml - settings for surfer.
+#
+# Copy this file to ~/.surfer/config.toml and remove the # from the lines
+# that you want to change. Each value that this file does not set comes
+# from config.rs. Cmd-Shift-, reads the file again: the opacity changes at
+# once, and the other settings apply to the next page load or buffer.
+# Keys and mouse buttons are in config.rs; change them there and build again.
+
+# The window
+# opacity = 1.0              # 0.2 to 1.0; Opt-Cmd-+ and Opt-Cmd-- change it
+# min_opacity = 0.2
+# borderless = true          # no title bar; macOS corners and shadow stay
+# statusbar = true           # status line at the bottom of the window
+# window_mode = "maximized"  # "maximized", "fullscreen" or "window"
+# window_size = [1200, 800]  # for window_mode = "window"
+# homepage = "about:blank"   # the page when surfer starts with no uri
+# target_blank = "show"      # links that open a new tab: "show" or "background"
+
+# The go menu
+# menu_rows = 12
+# frecency_weight = 8.0      # how much history frecency counts against the match
+
+# Files
+# download_dir = "~/Downloads/"
+# script_file = "~/.surfer/script.js"
+# style_dir = "~/.surfer/styles/"
+# bookmark_file = "~/.surfer/bookmarks"
+# readlater_file = "~/.surfer/readlater"
+# history_lookback = 90      # days of history to keep; 0 keeps all
+# history_file = "~/.surfer/history"
+
+# The user agent
+# user_agent = ""            # if not empty, replaces the whole user agent
+# ua_appname = "Version/26.0 Safari/605.1.15"
+# surfer_useragent = true      # add "surfer/2.1" to the user agent
+
+[search]
+# The engine for text that is not an address, in the go menu and Cmd-/.
+# default = "google"
+
+# More engines, or other uris for the engines of config.rs. %s is the
+# query. A first word that is an engine name selects it: "gh surfer".
+[search.engines]
+# google = "https://www.google.com/search?q=%s"
+# ddg = "https://duckduckgo.com/?q=%s"
+# gh = "https://github.com/search?q=%s"
+# wiki = "https://en.wikipedia.org/w/index.php?search=%s"
+# mdn = "https://developer.mozilla.org/en-US/search?q=%s"
+# crates = "https://crates.io/search?q=%s"
+
+# Page parameters for each new page. Per-site rules in config.rs, the
+# command line and the toggle keys override them.
+[defaults]
+# javascript = true
+# load_images = true
+# dark_mode = false
+# strict_tls = true
+# style = true               # site styles from style_dir
+# zoom_level = 1.0
+# ephemeral = false          # no cookies, cache or history on disk
+# media_manual_play = true   # media does not play until you click it
+# access_microphone = false
+# access_webcam = false
+# inspector = false
+# show_indicators = true
+# kiosk_mode = false
+# run_in_fullscreen = false

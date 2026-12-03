@@ -3,13 +3,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleExecutable</key>
-	<string>surf</string>
+	<string>surfer</string>
 	<key>CFBundleIdentifier</key>
-	<string>org.suckless.surf</string>
+	<string>dev.chrisaddy.surfer</string>
 	<key>CFBundleName</key>
-	<string>surf</string>
+	<string>surfer</string>
+	<key>CFBundleDisplayName</key>
+	<string>surfer</string>
 	<key>CFBundleIconFile</key>
-	<string>surf</string>
+	<string>surfer</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

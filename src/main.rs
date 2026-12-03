@@ -4,7 +4,15 @@
 // To understand surf, start reading main().
 
 mod actions;
+mod bench;
+mod block;
+mod buffer;
 mod client;
+mod help;
+mod menu;
+mod pages;
+mod settings;
+mod store;
 mod types;
 
 mod config {
@@ -20,7 +28,7 @@ use std::sync::OnceLock;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent,
@@ -33,7 +41,7 @@ use client::Client;
 use config::*;
 use types::*;
 
-pub const VERSION: &str = "2.1";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const NOIMAGES_RULE: &str = r#"[{"trigger":{"url-filter":".*","resource-type":["image"]},"action":{"type":"block"}}]"#;
 
@@ -41,7 +49,7 @@ const NOIMAGES_RULE: &str = r#"[{"trigger":{"url-filter":".*","resource-type":["
 pub struct Opts {
     pub cli: Params,
     pub stylefile: Option<String>,
-    pub scriptfile: String,
+    pub scriptfile: Option<String>,
     pub useragent: Option<String>,
 }
 
@@ -52,6 +60,8 @@ pub fn opts() -> &'static Opts {
 }
 
 thread_local! {
+    /// True until the first buffer loads the home page or a uri.
+    static HOMEPENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLIENTS: RefCell<Vec<Retained<Client>>> = const { RefCell::new(Vec::new()) };
     static NOIMAGES: RefCell<Option<Retained<WKContentRuleList>>> = const { RefCell::new(None) };
 }
@@ -70,7 +80,7 @@ fn die(msg: &str) -> ! {
 }
 
 fn usage() -> ! {
-    die("usage: surf [-dDfFiIkKmMnNsStTv]\n\
+    die("usage: surfer [-dDfFiIkKmMnNsStTv]\n\
          [-C stylefile] [-r scriptfile] [-u useragent] [-z zoomlevel] [uri]\n");
 }
 
@@ -87,7 +97,7 @@ pub fn spawn(argv: &[&str]) {
         return;
     };
     if let Err(e) = std::process::Command::new(cmd).args(args).spawn() {
-        eprintln!("surf: {cmd}: {e}");
+        eprintln!("surfer: {cmd}: {e}");
     }
 }
 
@@ -97,11 +107,26 @@ fn clientforwindow(w: Option<&objc2_app_kit::NSWindow>) -> Option<Retained<Clien
 }
 
 fn keypress(e: &NSEvent) -> bool {
-    let Some(c) = clientforwindow(e.window(MainThreadMarker::new().unwrap()).as_deref()) else {
+    let win = e.window(MainThreadMarker::new().unwrap());
+    let Some(c) = clientforwindow(win.as_deref()) else {
+        // Esc, Cmd-w and Cmd-, close the help window.
+        let m = e.modifierFlags().0 & MODMASK;
+        let k = e.charactersIgnoringModifiers().map(|s| s.to_string()).unwrap_or_default();
+        if (m == 0 && k == "\u{1b}") || (m == CMD && (k == "w" || k == ",")) {
+            return win.is_some_and(|w| help::close_if(&w));
+        }
         return false;
     };
-    // The prompt reads its own keys.
-    if c.cfg().kiosk_mode || c.bar_has_focus() {
+    // The menu reads its own keys, but Cmd-Enter does not get to it.
+    if c.menu_has_focus() {
+        let ret = e.keyCode() == 36 || e.keyCode() == 76;
+        if ret && e.modifierFlags().0 & MODMASK == CMD {
+            c.accept(true);
+            return true;
+        }
+        return false;
+    }
+    if c.cur().is_some_and(|b| b.cfg().kiosk_mode) {
         return false;
     }
     let Some(k) = e.charactersIgnoringModifiers()
@@ -128,7 +153,7 @@ fn buttonpress(e: &NSEvent) -> bool {
     let Some(c) = clientforwindow(e.window(MainThreadMarker::new().unwrap()).as_deref()) else {
         return false;
     };
-    if c.cfg().kiosk_mode {
+    if c.cur().is_some_and(|b| b.cfg().kiosk_mode) {
         return false;
     }
     let m = e.modifierFlags().0 & MODMASK;
@@ -157,10 +182,12 @@ fn buildmenu(mtm: MainThreadMarker) {
     };
 
     let bar = NSMenu::new(mtm);
-    submenu(&bar, "surf", &[
-        item("Hide surf", Some(sel!(hide:)), "h"),
+    submenu(&bar, "surfer", &[
+        item("Keys and Help", Some(sel!(showHelp:)), ","),
         NSMenuItem::separatorItem(mtm),
-        item("Quit surf", Some(sel!(terminate:)), "q"),
+        item("Hide surfer", Some(sel!(hide:)), "h"),
+        NSMenuItem::separatorItem(mtm),
+        item("Quit surfer", Some(sel!(terminate:)), "q"),
     ]);
     submenu(&bar, "Edit", &[
         item("Undo", Some(sel!(undo:)), "z"),
@@ -173,7 +200,7 @@ fn buildmenu(mtm: MainThreadMarker) {
     ]);
     let win = submenu(&bar, "Window", &[
         item("Minimize", Some(sel!(performMiniaturize:)), "m"),
-        item("Close", Some(sel!(performClose:)), "w"),
+        item("Close Window", Some(sel!(performClose:)), "W"),
     ]);
 
     let app = NSApplication::sharedApplication(mtm);
@@ -182,18 +209,21 @@ fn buildmenu(mtm: MainThreadMarker) {
 }
 
 fn setup(mtm: MainThreadMarker) {
+    store::secure();
+    store::prunehistory();
+    block::start();
     // Programs that surf starts must not become zombies.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
 
     let cb = RcBlock::new(|l: *mut WKContentRuleList, e: *mut objc2_foundation::NSError| {
         if let Some(e) = unsafe { e.as_ref() } {
-            eprintln!("surf: image rule: {}", e.localizedDescription());
+            eprintln!("surfer: image rule: {}", e.localizedDescription());
         }
         let l = unsafe { Retained::retain(l) };
         NOIMAGES.with_borrow_mut(|n| *n = l);
         let cs = CLIENTS.with_borrow(|cs| cs.clone());
-        for c in cs {
-            c.setusercontent(c.uri().as_deref());
+        for b in cs.iter().flat_map(|c| c.buffers_mru()) {
+            b.setusercontent(b.uri().as_deref());
         }
     });
     unsafe {
@@ -214,11 +244,27 @@ define_class!(
 
     unsafe impl NSObjectProtocol for AppDelegate {}
 
+    impl AppDelegate {
+        /// The Keys and Help item of the menu bar.
+        #[unsafe(method(showHelp:))]
+        fn show_help(&self, _sender: Option<&AnyObject>) {
+            help::show();
+        }
+    }
+
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _n: &NSNotification) {
             #[allow(deprecated)]
             NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+            // With no uri on the command line, and no link from another
+            // program (see open_urls), the first buffer loads the home page.
+            if HOMEPENDING.take() {
+                let b = CLIENTS.with_borrow(|cs| cs.first().and_then(|c| c.cur()));
+                if let Some(b) = b.filter(|b| b.uri().is_none()) {
+                    b.loaduri(&settings::settings().homepage);
+                }
+            }
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -227,16 +273,32 @@ define_class!(
         }
 
         /// Links from other programs, when surf is the default browser.
+        /// Each one opens in a new buffer of the front window.
         #[unsafe(method(application:openURLs:))]
         fn open_urls(&self, _a: &NSApplication, urls: &NSArray<NSURL>) {
+            HOMEPENDING.set(false);
             for u in urls.iter() {
                 let Some(s) = u.absoluteString() else { continue };
-                let reuse = CLIENTS.with_borrow(|cs| match cs.as_slice() {
-                    [c] if c.uri().is_none_or(|u| u == "about:blank") => Some(c.clone()),
-                    _ => None,
+                let key = NSApplication::sharedApplication(self.mtm()).keyWindow();
+                let c = CLIENTS.with_borrow(|cs| {
+                    key.as_deref()
+                        .and_then(|k| cs.iter().find(|c| std::ptr::eq(c.win(), k)))
+                        .or(cs.last())
+                        .cloned()
                 });
-                let c = reuse.unwrap_or_else(|| Client::new(None));
-                c.loaduri(&s.to_string());
+                let Some(c) = c else {
+                    if let Some(b) = Client::new().cur() {
+                        b.loaduri(&s.to_string());
+                    }
+                    continue;
+                };
+                // A window with only an empty buffer uses that buffer.
+                let b = match c.cur() {
+                    Some(b) if c.buffers_mru().len() == 1
+                        && b.uri().is_none_or(|u| u == "about:blank") => b,
+                    _ => c.addbuffer(None, true),
+                };
+                b.loaduri(&s.to_string());
             }
         }
     }
@@ -248,7 +310,7 @@ fn parseargs() -> (Opts, Option<String>) {
     let mut o = Opts {
         cli: Params::NONE,
         stylefile: None,
-        scriptfile: SCRIPTFILE.to_string(),
+        scriptfile: None,
         useragent: None,
     };
     let mut args = std::env::args().skip(1).peekable();
@@ -279,7 +341,7 @@ fn parseargs() -> (Opts, Option<String>) {
             let c = &mut o.cli;
             match f {
                 'C' => o.stylefile = Some(value()),
-                'r' => o.scriptfile = value(),
+                'r' => o.scriptfile = Some(value()),
                 'u' => o.useragent = Some(value()),
                 'z' => c.zoom_level = Some(value().parse().unwrap_or_else(|_| usage())),
                 'd' | 'D' => c.dark_mode = Some(f == 'D'),
@@ -290,7 +352,7 @@ fn parseargs() -> (Opts, Option<String>) {
                 'n' | 'N' => c.inspector = Some(f == 'N'),
                 's' | 'S' => c.javascript = Some(f == 'S'),
                 't' | 'T' => c.strict_tls = Some(f == 'T'),
-                'v' => die(&format!("surf-{VERSION}, see LICENSE for © details\n")),
+                'v' => die(&format!("surfer {VERSION}, see LICENSE for © details\n")),
                 _ => usage(),
             }
         }
@@ -299,9 +361,9 @@ fn parseargs() -> (Opts, Option<String>) {
 }
 
 fn main() {
+    store::migrate();
     let (o, uri) = parseargs();
     let _ = OPTS.set(o);
-    let uri = uri.unwrap_or_else(|| "about:blank".into());
 
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -327,8 +389,12 @@ fn main() {
     }
 
     setup(mtm);
-    let c = Client::new(None);
-    c.loaduri(&uri);
+    let c = Client::new();
+    bench::start();
+    match (uri, c.cur()) {
+        (Some(uri), Some(b)) => b.loaduri(&uri),
+        _ => HOMEPENDING.set(true),
+    }
 
     app.run();
 }

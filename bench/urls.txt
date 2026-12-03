@@ -1,0 +1,9 @@
+# Heavy and light sites for the benchmark. One uri on each line.
+https://www.cnn.com/
+https://www.theverge.com/
+https://www.bbc.com/news
+https://www.nytimes.com/
+https://www.espn.com/
+https://www.reddit.com/
+https://en.wikipedia.org/wiki/Web_browser
+https://github.com/rust-lang/rust

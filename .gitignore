@@ -1,6 +1,11 @@
 /config.rs
 /target/
+/surfer
+/surfer.icns
+/surfer.iconset/
+/surfer.app/
+/surfer.app.zip
+# old build output from before the rename
 /surf
 /surf.icns
-/surf.iconset/
 /surf.app/

@@ -1,75 +1,64 @@
 // See LICENSE file for copyright and license details.
 //
-// A Client is one browser window: an NSWindow with a WKWebView and a
-// prompt bar. It is also the delegate for all of them.
+// A Client is one browser window. It shows one buffer at a time; the other
+// buffers stay loaded and hidden, as with :set hidden in vim. At the top of
+// the window is the menu: a text field and the rows of the go menu.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
-use block2::{DynBlock, RcBlock};
-use objc2::rc::Retained;
+use block2::RcBlock;
+
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
-use objc2::{
-    define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
-};
-use objc2_security::SecTrust;
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBackingStoreType, NSControl,
-    NSControlTextEditingDelegate, NSFocusRingType, NSFont, NSFontWeightRegular,
-    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSTextField, NSTextFieldDelegate,
-    NSTextView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTabbingMode,
+    NSAnimatablePropertyContainer, NSApplication, NSBackgroundColorAttributeName,
+    NSFontAttributeName, NSFontWeightBold, NSForegroundColorAttributeName, NSAutoresizingMaskOptions, NSFontWeightMedium,
+    NSTextAlignment, NSBackingStoreType, NSColor, NSControl,
+    NSControlTextEditingDelegate, NSEventModifierFlags, NSFocusRingType, NSFont,
+    NSFontWeightRegular, NSLineBreakMode, NSStandardKeyBindingResponding, NSTextField, NSTextFieldDelegate, NSTextView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOrderingMode,
+    NSScreen, NSWindowButton, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSDictionary, NSError, NSKeyValueObservingOptions,
-    NSNotification, NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString, NSURLAuthenticationChallenge,
-    NSURLAuthenticationMethodServerTrust, NSURLCredential, NSURLErrorFailingURLErrorKey,
-    NSURLRequest, NSURLResponse, NSURLSessionAuthChallengeDisposition, NSURL,
+    NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSSize, NSTimer,
 };
-use objc2_web_kit::{
-    WKAudiovisualMediaTypes, WKDownload, WKDownloadDelegate, WKFrameInfo, WKMediaCaptureType,
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters,
-    WKPermissionDecision, WKScriptMessage, WKScriptMessageHandler, WKSecurityOrigin,
-    WKUIDelegate, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
-    WKWebViewConfiguration, WKWebpagePreferences, WKWebsiteDataStore, WKWindowFeatures,
-};
+use objc2_web_kit::WKWebViewConfiguration;
 
-use crate::actions::{find, reload};
-use crate::config::*;
+use crate::actions::{alternate, find, prompt};
+use crate::help::keyfor;
+use crate::buffer::{ns, tick, Buffer};
+use crate::clients;
+use crate::menu::{self, Item, Kind};
+use crate::settings::{searchuri, settings};
 use crate::types::*;
-use crate::{clients, noimages, opts, spawn, untilde};
 
-/// Reports the link under the mouse, for the title bar.
-const HOVERJS: &str = "(function(){var l=null;\
-    document.addEventListener('mouseover',function(e){\
-    var a=e.target.closest&&e.target.closest('a[href]');\
-    var h=a?a.href:'';if(h!==l){l=h;\
-    window.webkit.messageHandlers.surf.postMessage(h);}},true);\
-    document.addEventListener('mouseout',function(e){\
-    if(!e.relatedTarget&&l){l='';\
-    window.webkit.messageHandlers.surf.postMessage('');}},true);\
-    })();";
+const BARHEIGHT: f64 = 22.0;
+const ROWHEIGHT: f64 = 20.0;
+const STATUSHEIGHT: f64 = 18.0;
 
-const OBSERVED: &[&str] = &["title", "estimatedProgress", "URL", "loading", "hasOnlySecureContent"];
 
 pub struct Ivars {
-    pub cfg: Cell<Config>,
-    /// Parameters that a toggle key changed; uri parameters keep away.
-    pub modified: Cell<Params>,
     win: OnceCell<Retained<NSWindow>>,
-    view: OnceCell<Retained<WKWebView>>,
     bar: OnceCell<Retained<NSTextField>>,
-    pub overtitle: RefCell<Option<String>>,
+    rows: OnceCell<Vec<Retained<NSTextField>>>,
+    status: OnceCell<Retained<NSTextField>>,
+    /// The buffer list at the right end of the status bar, as the
+    /// workspaces of the i3 bar.
+    bufbar: OnceCell<Retained<NSTextField>>,
+    toast: OnceCell<Retained<NSTextField>>,
+    toastgen: Cell<u64>,
+    bufs: RefCell<Vec<Retained<Buffer>>>,
+    cur: RefCell<Option<Retained<Buffer>>>,
+    alt: RefCell<Option<Weak<Buffer>>>,
     pub needle: RefCell<String>,
-    pub erroruri: RefCell<Option<Retained<NSURL>>>,
-    pub promptmode: Cell<Prompt>,
-    pub tlserr: Cell<bool>,
-    pub errorpage: Cell<bool>,
+    promptmode: Cell<Prompt>,
+    items: RefCell<Vec<Item>>,
+    /// The candidates of the open menu; see menu::prepare.
+    cands: RefCell<Option<menu::Candidates>>,
+    sel: Cell<usize>,
 }
 
 define_class!(
@@ -79,552 +68,198 @@ define_class!(
     #[ivars = Ivars]
     pub struct Client;
 
-    impl Client {
-        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
-        fn observe(&self, _k: Option<&NSString>, _o: Option<&AnyObject>,
-                   _c: Option<&NSDictionary>, _ctx: *mut c_void) {
-            self.updatetitle();
-        }
-    }
-
     unsafe impl NSObjectProtocol for Client {}
-
-    unsafe impl WKScriptMessageHandler for Client {
-        /// The link under the mouse.
-        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        fn did_receive_message(&self, _uc: &WKUserContentController, m: &WKScriptMessage) {
-            let body = unsafe { m.body() };
-            if let Ok(s) = body.downcast::<NSString>() {
-                *self.ivars().overtitle.borrow_mut() = Some(s.to_string());
-                self.updatetitle();
-            }
-        }
-    }
 
     unsafe impl NSWindowDelegate for Client {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
-            let v = self.view();
-            unsafe {
-                for k in OBSERVED {
-                    v.removeObserver_forKeyPath(self, &NSString::from_str(k));
-                }
-                v.configuration().userContentController()
-                    .removeScriptMessageHandlerForName(&NSString::from_str("surf"));
-                v.stopLoading();
-                v.setNavigationDelegate(None);
-                v.setUIDelegate(None);
-                v.removeFromSuperview();
-                self.win().setDelegate(None);
+            let bufs: Vec<_> = self.ivars().bufs.borrow_mut().drain(..).collect();
+            for b in bufs {
+                b.close();
             }
+            *self.ivars().cur.borrow_mut() = None;
+            self.ivars().items.borrow_mut().clear();
+            self.win().setDelegate(None);
             clients().with_borrow_mut(|cs| cs.retain(|c| !ptr::eq(&**c, self)));
         }
     }
 
     unsafe impl NSControlTextEditingDelegate for Client {
-        /// The go and find prompt.
+        #[unsafe(method(controlTextDidChange:))]
+        fn text_did_change(&self, _n: &NSNotification) {
+            if matches!(self.ivars().promptmode.get(), Prompt::Go | Prompt::Later) {
+                self.refreshmenu(true);
+            }
+        }
+
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn do_command(&self, _ctl: &NSControl, _tv: &NSTextView, s: Sel) -> Bool {
-            let bar = self.bar();
-            if s == sel!(insertNewline:) {
-                let text = bar.stringValue().to_string();
-                self.hidebar();
-                match self.ivars().promptmode.get() {
-                    Prompt::Go => self.loaduri(&text),
-                    Prompt::Find => {
-                        *self.ivars().needle.borrow_mut() = text;
-                        find(self, &Arg::I(1));
-                    }
-                }
-                return Bool::YES;
-            }
-            if s == sel!(cancelOperation:) {
-                self.hidebar();
-                return Bool::YES;
-            }
-            Bool::NO
+            Bool::new(self.menucommand(s))
         }
     }
 
     unsafe impl NSTextFieldDelegate for Client {}
-
-    unsafe impl WKNavigationDelegate for Client {
-        #[unsafe(method(webView:decidePolicyForNavigationAction:preferences:decisionHandler:))]
-        fn decide_action(&self, _v: &WKWebView, na: &WKNavigationAction,
-                         prefs: &WKWebpagePreferences,
-                         dh: &DynBlock<dyn Fn(WKNavigationActionPolicy,
-                                              NonNull<WKWebpagePreferences>)>) {
-            let cancel = || dh.call((WKNavigationActionPolicy::Cancel, NonNull::from(prefs)));
-            let url = unsafe { na.request().URL() };
-            let uri = url.as_ref().and_then(|u| u.absoluteString()).map(|s| s.to_string());
-            let scheme = url.as_ref().and_then(|u| u.scheme())
-                .map(|s| s.to_string().to_lowercase());
-
-            if let (Some(scheme), Some(uri)) = (&scheme, &uri) {
-                if !["http", "https", "file", "about", "data", "blob", "javascript"]
-                    .contains(&scheme.as_str()) {
-                    let mut argv: Vec<&str> = PLUMB.to_vec();
-                    argv.push(uri);
-                    spawn(&argv);
-                    return cancel();
-                }
-            }
-
-            if unsafe { na.navigationType() } == WKNavigationType::LinkActivated {
-                let m = unsafe { na.modifierFlags() }.0 & MODMASK;
-                // WebKit gives the button as an index or as a mask.
-                let b = match unsafe { na.buttonNumber() } {
-                    2 | 4 => BTN_MIDDLE,
-                    _ => BTN_LEFT,
-                };
-                if let Some(bt) = BUTTONS.iter().find(|bt| bt.t == OnLink && bt.b == b && bt.m == m) {
-                    (bt.f)(self, &bt.a, uri.as_deref());
-                    return cancel();
-                }
-            }
-
-            let main = unsafe { na.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() });
-            if main && !self.ivars().errorpage.get() {
-                self.seturiparameters(uri.as_deref());
-                unsafe { prefs.setAllowsContentJavaScript(self.cfg().javascript) };
-            }
-            dh.call((WKNavigationActionPolicy::Allow, NonNull::from(prefs)));
-        }
-
-        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
-        fn decide_response(&self, _v: &WKWebView, nr: &WKNavigationResponse,
-                           dh: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>) {
-            let download = unsafe { nr.isForMainFrame() && !nr.canShowMIMEType() };
-            dh.call((if download {
-                WKNavigationResponsePolicy::Download
-            } else {
-                WKNavigationResponsePolicy::Allow
-            },));
-        }
-
-        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
-        fn action_download(&self, _v: &WKWebView, _na: &WKNavigationAction, d: &WKDownload) {
-            unsafe { d.setDelegate(Some(ProtocolObject::from_ref(self))) };
-        }
-
-        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
-        fn response_download(&self, _v: &WKWebView, _nr: &WKNavigationResponse, d: &WKDownload) {
-            unsafe { d.setDelegate(Some(ProtocolObject::from_ref(self))) };
-        }
-
-        #[unsafe(method(webView:didStartProvisionalNavigation:))]
-        fn did_start(&self, _v: &WKWebView, _n: Option<&WKNavigation>) {
-            if !self.ivars().errorpage.get() {
-                self.ivars().tlserr.set(false);
-            }
-            *self.ivars().overtitle.borrow_mut() = None;
-            self.updatetitle();
-        }
-
-        #[unsafe(method(webView:didCommitNavigation:))]
-        fn did_commit(&self, v: &WKWebView, _n: Option<&WKNavigation>) {
-            // A later page load is no longer the error page.
-            let uri = unsafe { v.URL() }.and_then(|u| u.absoluteString());
-            if self.ivars().errorpage.get()
-                && uri.is_some_and(|u| u.to_string() != "about:blank") {
-                self.ivars().errorpage.set(false);
-            }
-        }
-
-        #[unsafe(method(webView:didFinishNavigation:))]
-        fn did_finish(&self, _v: &WKWebView, _n: Option<&WKNavigation>) {
-            self.updatetitle();
-        }
-
-        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
-        fn did_fail(&self, _v: &WKWebView, _n: Option<&WKNavigation>, e: &NSError) {
-            let domain = e.domain().to_string();
-            // Cancelled, or the load turned into a download.
-            if (domain == "NSURLErrorDomain" && e.code() == -999)
-                || domain == "WebKitErrorDomain" {
-                self.updatetitle();
-                return;
-            }
-            let uri = unsafe { e.userInfo().objectForKey(NSURLErrorFailingURLErrorKey) }
-                .and_then(|o| o.downcast::<NSURL>().ok());
-            self.showerror(uri, e);
-        }
-
-        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
-        fn challenge(&self, _v: &WKWebView, ch: &NSURLAuthenticationChallenge,
-                     done: &DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition,
-                                           *mut NSURLCredential)>) {
-            // WebKit gives proxy objects that forward these methods, so
-            // the method checks of debug builds do not find them.
-            let ch: &AnyObject = ch;
-            let space = unsafe { rawsend(ch, sel!(protectionSpace)) };
-            let method = unsafe { rawsend(space, sel!(authenticationMethod)) }
-                as *const NSString;
-            let trust = unsafe { rawsend(space, sel!(serverTrust)) } as *const SecTrust;
-            let servertrust = unsafe { method.as_ref() }
-                .is_some_and(|m| m == unsafe { NSURLAuthenticationMethodServerTrust });
-
-            if let (true, Some(trust)) = (servertrust, unsafe { trust.as_ref() }) {
-                if !unsafe { trust.evaluate_with_error(ptr::null_mut()) } {
-                    self.ivars().tlserr.set(true);
-                    if !self.cfg().strict_tls {
-                        let cred: Retained<NSURLCredential> = unsafe {
-                            msg_send![NSURLCredential::class(), credentialForTrust: trust]
-                        };
-                        done.call((NSURLSessionAuthChallengeDisposition::UseCredential,
-                                   Retained::as_ptr(&cred) as *mut _));
-                        return;
-                    }
-                }
-            }
-            done.call((NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
-                       ptr::null_mut()));
-        }
-
-        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-        fn terminated(&self, v: &WKWebView) {
-            eprintln!("web process terminated");
-            unsafe { v.reload() };
-        }
-    }
-
-    unsafe impl WKDownloadDelegate for Client {
-        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
-        fn download_destination(&self, _d: &WKDownload, _r: &NSURLResponse, name: &NSString,
-                                done: &DynBlock<dyn Fn(*mut NSURL)>) {
-            let dir = untilde(DOWNLOADDIR);
-            let _ = std::fs::create_dir_all(&dir);
-            let name = name.to_string();
-            let name = std::path::Path::new(&name).file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "download".into());
-            let p = std::path::Path::new(&name);
-            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let ext = p.extension().map(|s| s.to_string_lossy().into_owned());
-
-            let mut path = std::path::Path::new(&dir).join(&name);
-            let mut i = 1;
-            while path.exists() {
-                let n = match &ext {
-                    Some(e) => format!("{stem}-{i}.{e}"),
-                    None => format!("{stem}-{i}"),
-                };
-                path = std::path::Path::new(&dir).join(n);
-                i += 1;
-            }
-
-            eprintln!("surf: download {}", path.display());
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-            done.call((Retained::as_ptr(&url) as *mut _,));
-        }
-
-        #[unsafe(method(downloadDidFinish:))]
-        fn download_finished(&self, _d: &WKDownload) {
-            eprintln!("surf: download finished");
-        }
-
-        #[unsafe(method(download:didFailWithError:resumeData:))]
-        fn download_failed(&self, _d: &WKDownload, e: &NSError, _rd: Option<&NSData>) {
-            eprintln!("surf: download failed: {}", e.localizedDescription());
-        }
-    }
-
-    unsafe impl WKUIDelegate for Client {
-        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
-        fn create_view(&self, _v: &WKWebView, conf: &WKWebViewConfiguration,
-                       _na: &WKNavigationAction, _wf: &WKWindowFeatures)
-            -> Option<Retained<WKWebView>> {
-            Some(Client::new(Some(conf)).view().clone())
-        }
-
-        #[unsafe(method(webViewDidClose:))]
-        fn did_close(&self, _v: &WKWebView) {
-            self.win().close();
-        }
-
-        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
-        fn alert(&self, _v: &WKWebView, msg: &NSString, _f: &WKFrameInfo,
-                 done: &DynBlock<dyn Fn()>) {
-            let done = done.copy();
-            let a = NSAlert::new(self.mtm());
-            a.setMessageText(msg);
-            let cb = RcBlock::new(move |_r: NSModalResponse| done.call(()));
-            a.beginSheetModalForWindow_completionHandler(self.win(), Some(&cb));
-        }
-
-        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
-        fn confirm(&self, _v: &WKWebView, msg: &NSString, _f: &WKFrameInfo,
-                   done: &DynBlock<dyn Fn(objc2::runtime::Bool)>) {
-            let done = done.copy();
-            let a = NSAlert::new(self.mtm());
-            a.setMessageText(msg);
-            a.addButtonWithTitle(&NSString::from_str("OK"));
-            a.addButtonWithTitle(&NSString::from_str("Cancel"));
-            let cb = RcBlock::new(move |r: NSModalResponse| {
-                done.call((objc2::runtime::Bool::new(r == NSAlertFirstButtonReturn),))
-            });
-            a.beginSheetModalForWindow_completionHandler(self.win(), Some(&cb));
-        }
-
-        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
-        fn text_input(&self, _v: &WKWebView, msg: &NSString, def: Option<&NSString>,
-                      _f: &WKFrameInfo, done: &DynBlock<dyn Fn(*mut NSString)>) {
-            let mtm = self.mtm();
-            let done = done.copy();
-            let a = NSAlert::new(mtm);
-            let empty = NSString::new();
-            let t = NSTextField::textFieldWithString(def.unwrap_or(&empty), mtm);
-            t.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 24.0)));
-            a.setMessageText(msg);
-            a.setAccessoryView(Some(&t));
-            a.addButtonWithTitle(&NSString::from_str("OK"));
-            a.addButtonWithTitle(&NSString::from_str("Cancel"));
-            let cb = RcBlock::new(move |r: NSModalResponse| {
-                if r == NSAlertFirstButtonReturn {
-                    let s = t.stringValue();
-                    done.call((Retained::as_ptr(&s) as *mut _,));
-                } else {
-                    done.call((ptr::null_mut(),));
-                }
-            });
-            a.beginSheetModalForWindow_completionHandler(self.win(), Some(&cb));
-        }
-
-        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
-        fn open_panel(&self, _v: &WKWebView, p: &WKOpenPanelParameters, _f: &WKFrameInfo,
-                      done: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
-            let done = done.copy();
-            let o = NSOpenPanel::openPanel(self.mtm());
-            unsafe {
-                o.setAllowsMultipleSelection(p.allowsMultipleSelection());
-                o.setCanChooseDirectories(p.allowsDirectories());
-            }
-            let o2 = o.clone();
-            let cb = RcBlock::new(move |r: NSModalResponse| {
-                if r == NSModalResponseOK {
-                    let urls = o2.URLs();
-                    done.call((Retained::as_ptr(&urls) as *mut _,));
-                } else {
-                    done.call((ptr::null_mut(),));
-                }
-            });
-            o.beginSheetModalForWindow_completionHandler(self.win(), &cb);
-        }
-
-        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
-        fn media_capture(&self, _v: &WKWebView, _o: &WKSecurityOrigin, _f: &WKFrameInfo,
-                         t: WKMediaCaptureType, dh: &DynBlock<dyn Fn(WKPermissionDecision)>) {
-            let c = self.cfg();
-            let ok = match t {
-                WKMediaCaptureType::Camera => c.access_webcam,
-                WKMediaCaptureType::Microphone => c.access_microphone,
-                _ => c.access_webcam && c.access_microphone,
-            };
-            dh.call((if ok { WKPermissionDecision::Grant } else { WKPermissionDecision::Deny },));
-        }
-    }
 );
 
-/// Sends a message that takes no arguments and returns an object, with no
-/// method checks. The result is not retained.
-unsafe fn rawsend(o: *const AnyObject, s: Sel) -> *const AnyObject {
-    if o.is_null() {
-        return ptr::null();
-    }
-    let f: unsafe extern "C-unwind" fn(*const AnyObject, Sel) -> *const AnyObject =
-        unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
-    unsafe { f(o, s) }
-}
-
-fn ns(s: &str) -> Retained<NSString> {
-    NSString::from_str(s)
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;")
-}
-
-/// s as a JavaScript string literal.
-fn jsstring(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\u{2028}' => o.push_str("\\u2028"),
-            '\u{2029}' => o.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
-thread_local! {
-    static REGEXES: RefCell<HashMap<&'static str, Option<regex::Regex>>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Compiles each regex in config.rs once.
-fn matches(re: &'static str, s: &str) -> bool {
-    REGEXES.with_borrow_mut(|m| {
-        m.entry(re)
-            .or_insert_with(|| match regex::Regex::new(re) {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    eprintln!("Could not compile regex: {re}: {e}");
-                    None
-                }
-            })
-            .as_ref()
-            .is_some_and(|r| r.is_match(s))
-    })
-}
-
-/// The uri for what the user typed: a uri, a file or a host name.
-fn makeuri(s: &str) -> Option<Retained<NSURL>> {
-    for p in ["http://", "https://", "file://", "about:", "data:"] {
-        if s.starts_with(p) {
-            return NSURL::URLWithString(&ns(s));
-        }
-    }
-    match std::fs::canonicalize(untilde(s)) {
-        Ok(path) => Some(NSURL::fileURLWithPath(&ns(&path.to_string_lossy()))),
-        Err(_) => NSURL::URLWithString(&ns(&format!("https://{s}"))),
-    }
-}
-
 impl Client {
-    pub fn new(conf: Option<&WKWebViewConfiguration>) -> Retained<Client> {
+    /// Makes a window with one buffer.
+    pub fn new() -> Retained<Client> {
         let mtm = MainThreadMarker::new().expect("main thread");
-        let mut cfg = DEFCONFIG;
-        opts().cli.apply(&mut cfg);
-
         let this = Client::alloc(mtm).set_ivars(Ivars {
-            cfg: Cell::new(cfg),
-            modified: Cell::new(Params::NONE),
             win: OnceCell::new(),
-            view: OnceCell::new(),
             bar: OnceCell::new(),
-            overtitle: RefCell::new(None),
+            rows: OnceCell::new(),
+            status: OnceCell::new(),
+            bufbar: OnceCell::new(),
+            toast: OnceCell::new(),
+            toastgen: Cell::new(0),
+            bufs: RefCell::new(Vec::new()),
+            cur: RefCell::new(None),
+            alt: RefCell::new(None),
             needle: RefCell::new(String::new()),
-            erroruri: RefCell::new(None),
             promptmode: Cell::new(Prompt::Go),
-            tlserr: Cell::new(false),
-            errorpage: Cell::new(false),
+            items: RefCell::new(Vec::new()),
+            cands: RefCell::new(None),
+            sel: Cell::new(0),
         });
         let c: Retained<Client> = unsafe { msg_send![super(this), init] };
 
-        let conf = match conf {
-            Some(conf) => Message::retain(conf),
-            None => unsafe {
-                let conf = WKWebViewConfiguration::new(mtm);
-                conf.setWebsiteDataStore(&*if cfg.ephemeral {
-                    WKWebsiteDataStore::nonPersistentDataStore(mtm)
-                } else {
-                    WKWebsiteDataStore::defaultDataStore(mtm)
-                });
-                let appname = if SURF_USERAGENT {
-                    format!("{UA_APPNAME} Surf/{}", crate::VERSION)
-                } else {
-                    UA_APPNAME.to_string()
-                };
-                conf.setApplicationNameForUserAgent(Some(&ns(&appname)));
-                conf.setMediaTypesRequiringUserActionForPlayback(if cfg.media_manual_play {
-                    WKAudiovisualMediaTypes::All
-                } else {
-                    WKAudiovisualMediaTypes::None
-                });
-                conf.preferences().setElementFullscreenEnabled(true);
-                conf
-            },
-        };
-        unsafe {
-            // Each window has its own scripts and styles.
-            let uc = WKUserContentController::new(mtm);
-            uc.addScriptMessageHandler_name(ProtocolObject::from_ref(&*c), &ns("surf"));
-            conf.setUserContentController(&uc);
+        let set = settings();
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0),
+                               NSSize::new(set.window_size.0, set.window_size.1));
+        let mut style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
+        if set.borderless {
+            // The page goes under the title bar.
+            style |= NSWindowStyleMask::FullSizeContentView;
         }
-
-        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WINSIZE.0, WINSIZE.1));
         let win = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm), rect,
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable,
-                NSBackingStoreType::Buffered, false)
+                NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false)
         };
         unsafe { win.setReleasedWhenClosed(false) };
+        if set.borderless {
+            // No title bar and no buttons, but the rounded corners, the edge
+            // and the shadow of a macOS window stay.
+            win.setTitlebarAppearsTransparent(true);
+            win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+            for b in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton,
+                      NSWindowButton::ZoomButton] {
+                if let Some(b) = win.standardWindowButton(b) {
+                    b.setHidden(true);
+                }
+            }
+        }
+        win.setHasShadow(true);
+        win.setAlphaValue(set.opacity.clamp(set.min_opacity, 1.0));
         win.setDelegate(Some(ProtocolObject::from_ref(&*c)));
         win.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
         win.setTabbingMode(NSWindowTabbingMode::Disallowed);
         let content = win.contentView().expect("content view");
         let bounds = content.bounds();
+        let font = NSFont::monospacedSystemFontOfSize_weight(13.0, unsafe { NSFontWeightRegular });
+        let top = bounds.size.height;
+        let pinned = NSAutoresizingMaskOptions::ViewWidthSizable
+            | NSAutoresizingMaskOptions::ViewMinYMargin;
 
-        let view = unsafe {
-            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), bounds, &conf)
-        };
-        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable
-            | NSAutoresizingMaskOptions::ViewHeightSizable);
-        unsafe {
-            view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*c)));
-            view.setUIDelegate(Some(ProtocolObject::from_ref(&*c)));
-            view.setAllowsBackForwardNavigationGestures(true);
-            view.setAllowsMagnification(true);
-            if !FULL_USERAGENT.is_empty() {
-                view.setCustomUserAgent(Some(&ns(FULL_USERAGENT)));
-            } else if let Some(ua) = &opts().useragent {
-                view.setCustomUserAgent(Some(&ns(ua)));
-            }
-        }
-        content.addSubview(&view);
-
-        let bar = NSTextField::textFieldWithString(&NSString::new(), mtm);
-        bar.setFrame(NSRect::new(NSPoint::new(0.0, bounds.size.height - 22.0),
-                                 NSSize::new(bounds.size.width, 22.0)));
-        bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable
-            | NSAutoresizingMaskOptions::ViewMinYMargin);
-        bar.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(13.0,
-            unsafe { NSFontWeightRegular })));
+        let bar = NSTextField::textFieldWithString(&ns(""), mtm);
+        bar.setFrame(NSRect::new(NSPoint::new(0.0, top - BARHEIGHT),
+                                 NSSize::new(bounds.size.width, BARHEIGHT)));
+        bar.setAutoresizingMask(pinned);
+        bar.setFont(Some(&font));
         bar.setBezeled(false);
         bar.setFocusRingType(NSFocusRingType::None);
         unsafe { bar.setDelegate(Some(ProtocolObject::from_ref(&*c))) };
         bar.setHidden(true);
         content.addSubview(&bar);
 
-        for k in OBSERVED {
-            unsafe {
-                view.addObserver_forKeyPath_options_context(
-                    &c, &ns(k), NSKeyValueObservingOptions::empty(), ptr::null_mut());
+        let rows: Vec<_> = (0..set.menu_rows + 1).map(|i| {
+            let r = NSTextField::labelWithString(&ns(""), mtm);
+            let y = top - BARHEIGHT - ROWHEIGHT * (i as f64 + 1.0);
+            r.setFrame(NSRect::new(NSPoint::new(0.0, y),
+                                   NSSize::new(bounds.size.width, ROWHEIGHT)));
+            r.setAutoresizingMask(pinned);
+            r.setFont(Some(&font));
+            r.setDrawsBackground(true);
+            r.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            r.setHidden(true);
+            content.addSubview(&r);
+            r
+        }).collect();
+
+        let status = NSTextField::labelWithString(&ns(""), mtm);
+        status.setFrame(NSRect::new(NSPoint::new(0.0, 0.0),
+                                    NSSize::new(bounds.size.width, STATUSHEIGHT)));
+        status.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable
+            | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        status.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0,
+            unsafe { NSFontWeightRegular })));
+        status.setDrawsBackground(true);
+        status.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        status.setHidden(!set.statusbar);
+        content.addSubview(&status);
+        let _ = c.ivars().status.set(status);
+
+        let bufbar = NSTextField::labelWithString(&ns(""), mtm);
+        bufbar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin
+            | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        bufbar.setDrawsBackground(true);
+        bufbar.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        bufbar.setHidden(!set.statusbar);
+        content.addSubview(&bufbar);
+        let _ = c.ivars().bufbar.set(bufbar);
+
+        // A short message at the top of the window, for example when a link
+        // opens a new buffer. See toast().
+        let toast = NSTextField::labelWithString(&ns(""), mtm);
+        toast.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(13.0,
+            unsafe { NSFontWeightMedium })));
+        toast.setTextColor(Some(&NSColor::whiteColor()));
+        toast.setDrawsBackground(true);
+        toast.setBackgroundColor(Some(&NSColor::controlAccentColor()));
+        toast.setAlignment(NSTextAlignment::Center);
+        toast.setWantsLayer(true);
+        unsafe {
+            let layer: Option<Retained<AnyObject>> = msg_send![&*toast, layer];
+            if let Some(l) = layer {
+                let _: () = msg_send![&*l, setCornerRadius: 6.0f64];
+                let _: () = msg_send![&*l, setMasksToBounds: true];
             }
         }
+        toast.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin
+            | NSAutoresizingMaskOptions::ViewMaxXMargin
+            | NSAutoresizingMaskOptions::ViewMinYMargin);
+        toast.setHidden(true);
+        content.addSubview(&toast);
+        let _ = c.ivars().toast.set(toast);
 
         let _ = c.ivars().win.set(win.clone());
-        let _ = c.ivars().view.set(view.clone());
         let _ = c.ivars().bar.set(bar);
+        let _ = c.ivars().rows.set(rows);
 
         let prev = clients().with_borrow(|cs| cs.last().map(|p| p.win().frame()));
         clients().with_borrow_mut(|cs| cs.push(c.clone()));
 
-        c.setparameters();
-        c.setusercontent(None);
+        c.addbuffer(None, true);
 
-        match prev {
-            Some(r) => {
-                win.setFrameTopLeftPoint(NSPoint::new(r.origin.x + 24.0,
-                                                      r.origin.y + r.size.height - 24.0));
+        let cfg = c.cur().expect("buffer").cfg();
+        let mode = set.window_mode.as_str();
+        match (mode, prev) {
+            ("maximized" | "fullscreen", _) => {
+                // The screen, less the menu bar and the Dock.
+                let screen = win.screen().or_else(|| NSScreen::mainScreen(mtm));
+                if let Some(s) = screen {
+                    win.setFrame_display(s.visibleFrame(), true);
+                }
             }
-            None => win.center(),
+            (_, Some(r)) => win.setFrameTopLeftPoint(NSPoint::new(
+                r.origin.x + 24.0, r.origin.y + r.size.height - 24.0)),
+            (_, None) => win.center(),
         }
         win.makeKeyAndOrderFront(None);
-        win.makeFirstResponder(Some(&view));
 
-        if cfg.run_in_fullscreen || cfg.kiosk_mode {
+        if mode == "fullscreen" || cfg.run_in_fullscreen || cfg.kiosk_mode {
             win.toggleFullScreen(None);
         }
         c
@@ -634,237 +269,425 @@ impl Client {
         self.ivars().win.get().expect("window")
     }
 
-    pub fn view(&self) -> &Retained<WKWebView> {
-        self.ivars().view.get().expect("view")
-    }
-
-    pub fn bar(&self) -> &NSTextField {
+    fn bar(&self) -> &NSTextField {
         self.ivars().bar.get().expect("bar")
     }
 
-    pub fn cfg(&self) -> Config {
-        self.ivars().cfg.get()
+    fn rows(&self) -> &[Retained<NSTextField>] {
+        self.ivars().rows.get().expect("rows")
     }
 
-    pub fn uri(&self) -> Option<String> {
-        unsafe { self.view().URL() }
-            .and_then(|u| u.absoluteString())
-            .map(|s| s.to_string())
+    /// The buffer that the window shows.
+    pub fn cur(&self) -> Option<Retained<Buffer>> {
+        self.ivars().cur.borrow().clone()
     }
 
-    fn hidebar(&self) {
-        self.bar().setHidden(true);
-        self.win().makeFirstResponder(Some(&**self.view()));
+    /// The buffers, the most recently used first.
+    pub fn buffers_mru(&self) -> Vec<Retained<Buffer>> {
+        let mut b = self.ivars().bufs.borrow().clone();
+        b.sort_by_key(|b| std::cmp::Reverse(b.ivars().used.get()));
+        b
     }
 
-    pub fn showbar(&self, mode: Prompt) {
+    /// Adds a buffer. It becomes the current buffer if show is true.
+    pub fn addbuffer(&self, conf: Option<&WKWebViewConfiguration>, show: bool) -> Retained<Buffer> {
+        self.addbufferwith(conf, show, false)
+    }
+
+    /// Adds a private buffer: no history, and cookies, cache and storage in
+    /// memory only.
+    pub fn addprivate(&self) -> Retained<Buffer> {
+        self.addbufferwith(None, true, true)
+    }
+
+    fn addbufferwith(&self, conf: Option<&WKWebViewConfiguration>, show: bool,
+                     private: bool) -> Retained<Buffer> {
+        let me = self.retain();
+        let t0 = std::time::Instant::now();
+        let b = Buffer::new(&me, conf, private);
+        if std::env::var_os("SURFER_TIMING").is_some() {
+            eprintln!("timing: new buffer {:?}", t0.elapsed());
+        }
+        b.ivars().used.set(tick());
+        let mut bufs = self.ivars().bufs.borrow_mut();
+        // A new buffer goes after the current buffer, as in a tab bar.
+        let at = self.cur()
+            .and_then(|c| bufs.iter().position(|x| ptr::eq(&**x, &*c)))
+            .map_or(bufs.len(), |i| i + 1);
+        bufs.insert(at, b.clone());
+        let n = bufs.len();
+        drop(bufs);
+        if show {
+            self.show(&b);
+        } else {
+            self.updatetitle();
+        }
+        // The first buffer of a window needs no message.
+        if n > 1 {
+            let i = at + 1;
+            self.toast(&if private {
+                format!("private buffer {i}/{n}: no history, no data on disk")
+            } else if show {
+                format!("new buffer {i}/{n} · {} goes back", keyfor(alternate, |_| true))
+            } else {
+                format!("buffer {i}/{n} opened in the background · {} finds it",
+                        keyfor(prompt, |a| matches!(a, Arg::Prompt(Prompt::Go))))
+            });
+        }
+        b
+    }
+
+    /// Shows text at the top of the window for a short time.
+    pub fn toast(&self, text: &str) {
+        let Some(t) = self.ivars().toast.get() else { return };
+        let Some(content) = self.win().contentView() else { return };
+        t.setStringValue(&ns(&format!("  {text}  ")));
+        t.sizeToFit();
+        let b = content.bounds();
+        let s = t.frame().size;
+        let (w, h) = ((s.width + 8.0).min(b.size.width), s.height + 6.0);
+        t.setFrame(NSRect::new(
+            NSPoint::new(((b.size.width - w) / 2.0).max(0.0), b.size.height - h - 36.0),
+            NSSize::new(w, h)));
+        t.setAlphaValue(1.0);
+        t.setHidden(false);
+
+        // A later message cancels the fade of an earlier one.
+        let gen = self.ivars().toastgen.get() + 1;
+        self.ivars().toastgen.set(gen);
+        let me = self.retain();
+        let fade = RcBlock::new(move |_t: NonNull<NSTimer>| {
+            if me.ivars().toastgen.get() == gen {
+                if let Some(t) = me.ivars().toast.get() {
+                    t.animator().setAlphaValue(0.0);
+                }
+            }
+        });
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(2.5, false, &fade) };
+    }
+
+    /// Makes b the buffer that the window shows.
+    pub fn show(&self, b: &Retained<Buffer>) {
+        let old = self.cur();
+        if old.as_ref().is_some_and(|o| ptr::eq(&**o, &**b)) {
+            return;
+        }
+        let content = self.win().contentView().expect("content view");
+        if let Some(old) = &old {
+            old.view().removeFromSuperview();
+            *self.ivars().alt.borrow_mut() = Some(Weak::from_retained(old));
+        }
+        let v = b.view();
+        v.setFrame(self.viewframe());
+        // Below the menu, so that the menu stays on top.
+        content.addSubview_positioned_relativeTo(v, NSWindowOrderingMode::Below, Some(self.bar()));
+        b.ivars().used.set(tick());
+        *self.ivars().cur.borrow_mut() = Some(b.clone());
+        if self.bar().isHidden() {
+            self.win().makeFirstResponder(Some(&**v));
+        }
+        self.updatetitle();
+    }
+
+    /// Shows the buffer before (-1) or after (+1) the current buffer.
+    pub fn cycle(&self, dir: i32) {
+        let bufs = self.ivars().bufs.borrow().clone();
+        let Some(cur) = self.cur() else { return };
+        let Some(i) = bufs.iter().position(|b| ptr::eq(&**b, &*cur)) else { return };
+        let n = bufs.len() as i32;
+        let j = (i as i32 + dir).rem_euclid(n) as usize;
+        self.show(&bufs[j]);
+    }
+
+    /// Shows the buffer that the window showed before this one.
+    pub fn alternate(&self) {
+        let alt = self.ivars().alt.borrow().as_ref().and_then(|w| w.load());
+        if let Some(b) = alt.filter(|a| self.has(a)) {
+            self.show(&b);
+        }
+    }
+
+    fn has(&self, b: &Buffer) -> bool {
+        self.ivars().bufs.borrow().iter().any(|x| ptr::eq(&**x, b))
+    }
+
+    /// Closes buffer b. The window shows the alternate buffer, or the most
+    /// recently used one. The window closes with its last buffer.
+    pub fn closebuffer(&self, b: &Buffer) {
+        if !self.has(b) {
+            return;
+        }
+        self.ivars().bufs.borrow_mut().retain(|x| !ptr::eq(&**x, b));
+        b.close();
+        let wascur = self.cur().is_some_and(|c| ptr::eq(&*c, b));
+        if !wascur {
+            self.updatetitle();
+            return;
+        }
+        *self.ivars().cur.borrow_mut() = None;
+        let alt = self.ivars().alt.borrow().as_ref().and_then(|w| w.load())
+            .filter(|a| self.has(a));
+        let next = alt.or_else(|| self.buffers_mru().into_iter().next());
+        match next {
+            Some(n) => self.show(&n),
+            None => self.win().close(),
+        }
+    }
+
+    /// The frame of a web view: the window, less the status bar.
+    pub fn viewframe(&self) -> NSRect {
+        let mut r = self.win().contentView().expect("content view").bounds();
+        if settings().statusbar {
+            r.origin.y += STATUSHEIGHT;
+            r.size.height -= STATUSHEIGHT;
+        }
+        r
+    }
+
+    /// Sets the window title and the status bar.
+    pub fn updatetitle(&self) {
+        let Some(b) = self.cur() else { return };
+        let name = b.name();
+        let text = if b.cfg().show_indicators {
+            let bufs = self.ivars().bufs.borrow();
+            let n = bufs.len();
+            let i = bufs.iter().position(|x| ptr::eq(&**x, &*b)).map_or(0, |i| i + 1);
+            let count = if n > 1 { format!(" {i}/{n}") } else { String::new() };
+            format!("{}{count} | {name}", b.indicators())
+        } else {
+            name
+        };
+        let text = ns(&text);
+        self.win().setTitle(&text);
+        if let Some(s) = self.ivars().status.get() {
+            s.setStringValue(&text);
+        }
+        self.updatebufbar();
+    }
+
+    /// Draws the buffer list: a box with the number of each buffer, and
+    /// the buffer on the screen in the accent color.
+    fn updatebufbar(&self) {
+        let (Some(bar), Some(status)) = (self.ivars().bufbar.get(), self.ivars().status.get())
+        else { return };
+        let Some(content) = self.win().contentView() else { return };
+        let cur = self.cur();
+        let bufs = self.ivars().bufs.borrow();
+
+        let mut text = String::new();
+        let mut boxes = Vec::new();
+        for (i, b) in bufs.iter().enumerate() {
+            if i > 0 {
+                text.push(' ');
+            }
+            let label = format!(" {} ", i + 1);
+            let on = cur.as_ref().is_some_and(|c| ptr::eq(&**c, &**b));
+            boxes.push((text.len(), label.len(), on));
+            text.push_str(&label);
+        }
+        text.push(' ');
+
+        let s = NSMutableAttributedString::initWithString(
+            NSMutableAttributedString::alloc(), &ns(&text));
+        let all = NSRange::new(0, text.len());
+        let regular = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular });
+        let bold = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { NSFontWeightBold });
+        let (accent, idle) = (NSColor::controlAccentColor(),
+                              NSColor::unemphasizedSelectedContentBackgroundColor());
+        let (white, label) = (NSColor::whiteColor(), NSColor::labelColor());
+        unsafe {
+            s.addAttribute_value_range(NSFontAttributeName, &regular, all);
+            for (at, len, on) in boxes {
+                let r = NSRange::new(at, len);
+                s.addAttribute_value_range(NSBackgroundColorAttributeName,
+                                           if on { &*accent } else { &*idle }, r);
+                s.addAttribute_value_range(NSForegroundColorAttributeName,
+                                           if on { &*white } else { &*label }, r);
+                if on {
+                    s.addAttribute_value_range(NSFontAttributeName, &bold, r);
+                }
+            }
+        }
+        bar.setAttributedStringValue(&s);
+        bar.sizeToFit();
+
+        // At the right end of the status bar; the status text stops before it.
+        let w = content.bounds().size.width;
+        let bw = bar.frame().size.width.min(w);
+        bar.setFrame(NSRect::new(NSPoint::new(w - bw, 0.0), NSSize::new(bw, STATUSHEIGHT)));
+        status.setFrame(NSRect::new(NSPoint::new(0.0, 0.0),
+                                    NSSize::new((w - bw).max(0.0), STATUSHEIGHT)));
+    }
+
+    /// Changes the opacity of the window by d, or sets it to the opacity of
+    /// the settings if d is 0.
+    pub fn opacity(&self, d: f64) {
+        let s = settings();
+        let w = self.win();
+        let a = if d == 0.0 { s.opacity } else { w.alphaValue() + d };
+        w.setAlphaValue(a.clamp(s.min_opacity, 1.0));
+    }
+
+    /// Opens the menu: the go menu with rows, or the find prompt.
+    pub fn showmenu(&self, mode: Prompt) {
         let bar = self.bar();
         self.ivars().promptmode.set(mode);
-        bar.setPlaceholderString(Some(&ns(match mode {
-            Prompt::Go => "Go:",
-            Prompt::Find => "Find:",
+        let engine = settings().search.clone();
+        bar.setPlaceholderString(Some(&ns(&match mode {
+            Prompt::Go => "go: buffer, bookmark, history, uri or search".to_string(),
+            Prompt::Find => "find:".to_string(),
+            Prompt::Search => format!("search {engine}: (or start with an engine name)"),
+            Prompt::Later => {
+                let n = crate::store::readlater().len();
+                format!("read later: {n} pages, the oldest first")
+            }
         })));
         let text = match mode {
-            Prompt::Go => self.uri().unwrap_or_default(),
             Prompt::Find => self.ivars().needle.borrow().clone(),
+            _ => String::new(),
         };
         bar.setStringValue(&ns(&text));
         bar.setHidden(false);
         self.win().makeFirstResponder(Some(bar));
         unsafe { bar.selectText(None) };
+        *self.ivars().cands.borrow_mut() = None;
+        self.refreshmenu(true);
     }
 
-    /// True when the prompt bar has the keyboard focus.
-    pub fn bar_has_focus(&self) -> bool {
+    pub fn hidemenu(&self) {
+        *self.ivars().cands.borrow_mut() = None;
+        self.bar().setHidden(true);
+        for r in self.rows() {
+            r.setHidden(true);
+        }
+        self.ivars().items.borrow_mut().clear();
+        if let Some(b) = self.cur() {
+            self.win().makeFirstResponder(Some(&**b.view()));
+        }
+    }
+
+    /// True when the menu has the keyboard focus.
+    pub fn menu_has_focus(&self) -> bool {
         let bar = self.bar();
         if bar.isHidden() {
             return false;
         }
-        let fr = self.win().firstResponder();
-        let ed = bar.currentEditor();
-        match (fr, ed) {
-            (Some(fr), Some(ed)) => ptr::eq(Retained::as_ptr(&fr) as *const AnyObject,
-                                            Retained::as_ptr(&ed) as *const AnyObject),
+        match (self.win().firstResponder(), bar.currentEditor()) {
+            (Some(fr), Some(ed)) => ptr::eq(Retained::as_ptr(&fr).cast::<u8>(),
+                                            Retained::as_ptr(&ed).cast::<u8>()),
             _ => false,
         }
     }
 
-    pub fn loaduri(&self, s: &str) {
-        if s.is_empty() {
-            return;
+    /// Finds the rows for the text in the menu and draws them. With reset,
+    /// the selection goes to the first row (see menu::firstrow).
+    fn refreshmenu(&self, reset: bool) {
+        let t0 = std::time::Instant::now();
+        self.refreshmenu1(reset);
+        if std::env::var_os("SURFER_TIMING").is_some() {
+            eprintln!("timing: menu {:?}", t0.elapsed());
         }
-        let Some(u) = makeuri(s) else {
-            eprintln!("surf: invalid uri: {s}");
-            return;
-        };
-        let v = self.view();
-        self.ivars().errorpage.set(false);
-        unsafe {
-            if v.URL().is_some_and(|cur| cur.isEqual(Some(&u))) {
-                reload(self, &Arg::I(0));
-            } else if u.isFileURL() {
-                // Let the page read its own directory.
-                let isdir = u.path().is_some_and(|p| {
-                    std::path::Path::new(&p.to_string()).is_dir()
-                });
-                let dir = if isdir { Some(u.clone()) } else { u.URLByDeletingLastPathComponent() };
-                v.loadFileURL_allowingReadAccessToURL(&u, dir.as_deref().unwrap_or(&u));
-            } else {
-                v.loadRequest(&NSURLRequest::requestWithURL(&u));
-            }
-        }
-        self.updatetitle();
     }
 
-    pub fn updatetitle(&self) {
-        let v = self.view();
+    fn refreshmenu1(&self, reset: bool) {
+        let text = self.bar().stringValue().to_string();
+        let mode = self.ivars().promptmode.get();
+        let items = if matches!(mode, Prompt::Go | Prompt::Later) {
+            let mut cands = self.ivars().cands.borrow_mut();
+            let c = cands.get_or_insert_with(|| menu::prepare(self, mode == Prompt::Later));
+            menu::candidates(c, &text)
+        } else {
+            Vec::new()
+        };
+        let sel = if reset { menu::firstrow(self, &items) } else { self.ivars().sel.get() };
+        let sel = sel.min(items.len().saturating_sub(1));
+        self.ivars().sel.set(sel);
+        let cur = self.cur();
+        let (selbg, selfg) = (NSColor::selectedContentBackgroundColor(),
+                              NSColor::alternateSelectedControlTextColor());
+        let (bg, fg) = (NSColor::windowBackgroundColor(), NSColor::labelColor());
+
+        for (i, r) in self.rows().iter().enumerate() {
+            match items.get(i) {
+                Some(it) => {
+                    let iscur = it.buf.as_ref().zip(cur.as_ref())
+                        .is_some_and(|(a, b)| ptr::eq(&**a, &**b));
+                    r.setStringValue(&ns(&it.line(iscur)));
+                    let s = i == sel;
+                    r.setBackgroundColor(Some(if s { &selbg } else { &bg }));
+                    r.setTextColor(Some(if s { &selfg } else { &fg }));
+                    r.setHidden(false);
+                }
+                None => r.setHidden(true),
+            }
+        }
+        *self.ivars().items.borrow_mut() = items;
+    }
+
+    /// The keys of the menu. Returns true if the menu used the command.
+    fn menucommand(&self, s: Sel) -> bool {
         let iv = self.ivars();
-        let over = iv.overtitle.borrow().clone().filter(|s| !s.is_empty());
-        let title = unsafe { v.title() }.map(|s| s.to_string()).filter(|s| !s.is_empty());
-        let erroruri = if iv.errorpage.get() {
-            iv.erroruri.borrow().as_ref()
-                .and_then(|u| u.absoluteString()).map(|s| s.to_string())
+        let n = iv.items.borrow().len();
+        if s == sel!(cancelOperation:) {
+            self.hidemenu();
+        } else if s == sel!(moveDown:) || s == sel!(moveUp:) {
+            if n > 0 {
+                let d = if s == sel!(moveDown:) { 1 } else { n - 1 };
+                iv.sel.set((iv.sel.get() + d) % n);
+                self.refreshmenu(false);
+            }
+        } else if s == sel!(insertTab:) {
+            // Complete the text with the uri of the selected row.
+            let uri = iv.items.borrow().get(iv.sel.get()).map(|it| it.uri.clone());
+            if let Some(uri) = uri {
+                self.bar().setStringValue(&ns(&uri));
+                if let Some(ed) = self.bar().currentEditor() {
+                    unsafe { ed.moveToEndOfDocument(None) };
+                }
+                self.refreshmenu(false);
+            }
+        } else if s == sel!(insertNewline:) {
+            self.accept(false);
         } else {
-            None
-        };
-        let name = over.or(erroruri).or(title).or_else(|| self.uri()).unwrap_or_default();
-        let c = self.cfg();
+            return false;
+        }
+        true
+    }
 
-        if !c.show_indicators {
-            self.win().setTitle(&ns(&name));
+    /// Enter: use the selected row. With Shift, go to the text as typed.
+    /// With newbuf (Cmd-Enter), open the page in a new buffer.
+    pub fn accept(&self, newbuf: bool) {
+        let text = self.bar().stringValue().to_string();
+        let shift = NSApplication::sharedApplication(self.mtm()).currentEvent()
+            .is_some_and(|e| e.modifierFlags().contains(NSEventModifierFlags::Shift));
+        let item = self.ivars().items.borrow().get(self.ivars().sel.get()).cloned();
+        let mode = self.ivars().promptmode.get();
+        self.hidemenu();
+        let Some(cur) = self.cur() else { return };
+
+        if mode == Prompt::Find {
+            *self.ivars().needle.borrow_mut() = text;
+            find(self, &Arg::I(1));
             return;
         }
-
-        let flag = |on: bool, ch: char| if on { ch.to_ascii_uppercase() } else { ch };
-        let t: String = [
-            flag(c.load_images, 'i'),
-            flag(c.javascript, 's'),
-            flag(c.style, 'm'),
-            flag(c.strict_tls, 't'),
-            flag(c.dark_mode, 'd'),
-        ].iter().collect();
-
-        let https = unsafe { v.URL() }
-            .and_then(|u| u.scheme())
-            .is_some_and(|s| s.to_string() == "https");
-        let p = if !https {
-            '-'
-        } else if iv.tlserr.get() || !unsafe { v.hasOnlySecureContent() } {
-            'U'
-        } else {
-            'T'
-        };
-
-        let progress = (unsafe { v.estimatedProgress() } * 100.0) as i32;
-        let s = if unsafe { v.isLoading() } && progress != 100 {
-            format!("[{progress}%] {t}:{p} | {name}")
-        } else {
-            format!("{t}:{p} | {name}")
-        };
-        self.win().setTitle(&ns(&s));
-    }
-
-    /// Sets the parameters for a page load of uri. Precedence, low to high:
-    /// DEFCONFIG, URIPARAMS, the command line, toggle keys.
-    pub fn seturiparameters(&self, uri: Option<&str>) {
-        let mut cfg = DEFCONFIG;
-        if let Some(uri) = uri {
-            if let Some(p) = URIPARAMS.iter().find(|p| matches(p.uri, uri)) {
-                p.set.apply(&mut cfg);
+        if mode == Prompt::Search {
+            if text.trim().is_empty() {
+                return;
             }
+            let b = if newbuf { self.addbuffer(None, true) } else { cur };
+            b.loaduri(&searchuri(&text));
+            return;
         }
-        opts().cli.apply(&mut cfg);
-        self.ivars().modified.get().apply(&mut cfg);
-        self.ivars().cfg.set(cfg);
-
-        self.setparameters();
-        self.setusercontent(uri);
-    }
-
-    /// Applies the parameters that change the view at once.
-    pub fn setparameters(&self) {
-        let v = self.view();
-        let c = self.cfg();
-        unsafe {
-            let name = if c.dark_mode { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua };
-            v.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
-            v.setInspectable(c.inspector);
-            v.setPageZoom(c.zoom_level);
+        if mode == Prompt::Later && item.is_none() {
+            return;
         }
-        self.updatetitle();
-    }
-
-    fn getstyle(uri: Option<&str>) -> Option<String> {
-        if let Some(f) = &opts().stylefile {
-            return std::fs::read_to_string(untilde(f)).ok();
-        }
-        let uri = uri.unwrap_or("");
-        STYLES.iter()
-            .find(|(re, _)| matches(re, uri))
-            .and_then(|(_, file)| std::fs::read_to_string(untilde(&format!("{STYLEDIR}{file}"))).ok())
-    }
-
-    /// User scripts and content rules apply from the next page load.
-    pub fn setusercontent(&self, uri: Option<&str>) {
-        let mtm = self.mtm();
-        let c = self.cfg();
-        let script = |src: &str, t: WKUserScriptInjectionTime, main: bool| unsafe {
-            WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                WKUserScript::alloc(mtm), &ns(src), t, main)
+        let uri = match item {
+            _ if shift && mode == Prompt::Go => text.trim().to_string(),
+            Some(Item { kind: Kind::Buf, buf: Some(nb), .. }) => return self.show(&nb),
+            Some(it) => it.uri,
+            None => text.trim().to_string(),
         };
-        unsafe {
-            let uc = self.view().configuration().userContentController();
-            uc.removeAllUserScripts();
-            uc.removeAllContentRuleLists();
-
-            uc.addUserScript(&script(HOVERJS, WKUserScriptInjectionTime::AtDocumentEnd, true));
-
-            if c.style {
-                if let Some(css) = Self::getstyle(uri) {
-                    let js = format!(
-                        "(function(){{var s=document.createElement('style');\
-                         s.id='surf-style';s.textContent={};\
-                         var a=function(){{(document.head||document.documentElement)\
-                         .appendChild(s);}};\
-                         if(document.documentElement)a();\
-                         else document.addEventListener('readystatechange',a,\
-                         {{once:true}});}})();", jsstring(&css));
-                    uc.addUserScript(&script(&js, WKUserScriptInjectionTime::AtDocumentStart, false));
-                }
-            }
-
-            if let Ok(js) = std::fs::read_to_string(untilde(&opts().scriptfile)) {
-                uc.addUserScript(&script(&js, WKUserScriptInjectionTime::AtDocumentEnd, true));
-            }
-
-            if !c.load_images {
-                if let Some(rules) = noimages().with_borrow(|n| n.clone()) {
-                    uc.addContentRuleList(&rules);
-                }
-            }
-        }
-    }
-
-    pub fn evalscript(&self, js: &str) {
-        unsafe { self.view().evaluateJavaScript_completionHandler(&ns(js), None) };
-    }
-
-    fn showerror(&self, uri: Option<Retained<NSURL>>, e: &NSError) {
-        let code = e.code();
-        let hint = if self.cfg().strict_tls
-            && e.domain().to_string() == "NSURLErrorDomain"
-            && (-1206..=-1200).contains(&code) {
-            "<p>The certificate is not trusted. Press Cmd-Shift-t to turn off strict TLS.</p>"
-        } else {
-            ""
-        };
-        let u = uri.as_ref().and_then(|u| u.absoluteString())
-            .map(|s| s.to_string()).unwrap_or_default();
-        let html = format!("<html><body><p>Could not load {}:</p><p>{}</p>{}</body></html>",
-                           html_escape(&u), html_escape(&e.localizedDescription().to_string()),
-                           hint);
-        *self.ivars().erroruri.borrow_mut() = uri;
-        unsafe { self.view().loadHTMLString_baseURL(&ns(&html), None) };
-        self.ivars().errorpage.set(true);
+        let b = if newbuf { self.addbuffer(None, true) } else { cur };
+        b.loaduri(&uri);
     }
 }

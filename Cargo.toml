@@ -1,13 +1,13 @@
 [package]
-name = "surf"
-version = "2.1.0"
+name = "surfer"
+version = "1.0.0"
 edition = "2021"
-description = "surf, the suckless browser, ported to macOS with Cocoa and WKWebView"
+description = "surfer: a fast, private, keyboard web browser for macOS, from suckless surf"
 license = "MIT"
 build = "build.rs"
 
 [[bin]]
-name = "surf"
+name = "surfer"
 path = "src/main.rs"
 
 [dependencies]
@@ -19,6 +19,9 @@ objc2-app-kit = "0.3"
 objc2-web-kit = "0.3"
 objc2-security = "0.3"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+frizbee = "0.13"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 [profile.release]
 lto = true
