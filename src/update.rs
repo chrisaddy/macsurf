@@ -48,6 +48,13 @@ fn parse(v: &str) -> Vec<u64> {
 
 /// Starts the check if it is due.
 pub fn start() {
+    // A test hook: SURFER_UPDATE_TEST=v9.9.9 shows the dialog for that
+    // version, and prints the answer; it does not download or install.
+    if let Ok(tag) = std::env::var("SURFER_UPDATE_TEST") {
+        let b = RcBlock::new(move |_t: NonNull<NSTimer>| ask(&tag));
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(2.0, false, &b) };
+        return;
+    }
     if !settings().update_check || appbundle().is_none() {
         return;
     }
@@ -109,9 +116,15 @@ fn ask(tag: &str) {
          What is new: https://github.com/{REPO}/releases/tag/{tag}",
         crate::VERSION)));
     a.addButtonWithTitle(&NSString::from_str("Install and restart"));
-    a.addButtonWithTitle(&NSString::from_str("Later"));
+    // Esc means Later.
+    a.addButtonWithTitle(&NSString::from_str("Later"))
+        .setKeyEquivalent(&NSString::from_str("\u{1b}"));
     a.addButtonWithTitle(&NSString::from_str("Skip this version"));
     let r = a.runModal();
+    if std::env::var_os("SURFER_UPDATE_TEST").is_some() {
+        println!("update: answer {r}");
+        return;
+    }
     if r == NSAlertFirstButtonReturn {
         install(tag);
     } else if r != NSAlertSecondButtonReturn {
