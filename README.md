@@ -1,15 +1,17 @@
 # macsurf
 
 macsurf is a port of [surf](https://surf.suckless.org), the simple web
-browser from suckless, to macOS. It uses Cocoa and WKWebView in place of GTK
-and WebKitGTK, because WebKitGTK does not build on macOS.
+browser from suckless, to macOS. It is written in Rust. It uses Cocoa and
+WKWebView, through the [objc2](https://github.com/madsmtm/objc2) bindings,
+in place of GTK and WebKitGTK, because WebKitGTK does not build on macOS.
 
 macsurf keeps the surf design: one window for each page, no browser chrome,
-and all configuration in a C header file.
+and all configuration in a source file that you compile in.
 
 ## Requirements
 
-- macOS 13.3 or later
+- macOS 14 or later
+- Rust 1.85 or later (`cargo`)
 - The Xcode command line tools (`xcode-select --install`)
 
 ## Build and install
@@ -20,8 +22,20 @@ make app        # surf.app
 make install    # /usr/local/bin/surf and /Applications/surf.app
 ```
 
-The first build copies `config.def.h` to `config.h`. Edit `config.h` and
-build again to change the configuration.
+The first build copies `config.def.rs` to `config.rs`. Edit `config.rs`
+and build again to change the configuration. `cargo build --release` also
+works; `make` copies the binary to `./surf` and makes the app bundle.
+
+## Source
+
+| File             | Contents                                         |
+|------------------|--------------------------------------------------|
+| `config.def.rs`  | The default configuration: settings, keys, buttons |
+| `src/main.rs`    | Command line, application, menu, key and mouse events |
+| `src/client.rs`  | One window: the web view, the prompt and the delegates |
+| `src/actions.rs` | The functions that keys and buttons call         |
+| `src/types.rs`   | The types that the configuration uses            |
+| `build.rs`       | Copies the configuration and puts Info.plist in the binary |
 
 ## Use
 
@@ -81,8 +95,8 @@ forward mouse buttons go back and forward.
 ## Files
 
 - `~/.surf/script.js` runs on each page.
-- `~/.surf/styles/default.css` applies to each page. Change the `styles`
-  table in `config.h` to use other files for other sites.
+- `~/.surf/styles/default.css` applies to each page. Change the `STYLES`
+  table in `config.rs` to use other files for other sites.
 - Downloads go to `~/Downloads`.
 
 ## Differences from surf

@@ -1,28 +1,16 @@
 # surf for macOS - simple browser on Cocoa and WKWebView
 # See LICENSE file for copyright and license details.
-# usage: make [app|install]
-
-VERSION = 2.1
+# usage: make [app|install|clean]
 
 PREFIX = /usr/local
 APPDIR = /Applications
-
-CC = clang
-MACCFLAGS = -fobjc-arc -mmacosx-version-min=13.3 -Wall -Wno-unused-function \
-            -DVERSION=\"$(VERSION)\" $(CFLAGS)
-MACLIBS = -framework Cocoa -framework WebKit -framework SecurityInterface
+BIN = target/release/surf
 
 all: surf
 
-config.h:
-	cp config.def.h $@
-
-surf.plist: Info.plist
-	sed "s/VERSION/$(VERSION)/g" < Info.plist > $@
-
-surf: surf.m config.h arg.h surf.plist
-	$(CC) $(MACCFLAGS) $(LDFLAGS) -o $@ surf.m $(MACLIBS) \
-	    -Wl,-sectcreate,__TEXT,__info_plist,surf.plist
+surf:
+	cargo build --release
+	cp $(BIN) surf
 
 surf.icns: surf.png
 	rm -rf surf.iconset
@@ -36,18 +24,20 @@ surf.icns: surf.png
 	iconutil -c icns -o $@ surf.iconset
 	rm -rf surf.iconset
 
-surf.app: surf surf.plist surf.icns
+surf.app: surf surf.icns
 	rm -rf $@
 	mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	cp surf $@/Contents/MacOS/surf
-	cp surf.plist $@/Contents/Info.plist
+	sed "s/VERSION/$$(cargo pkgid | sed 's/.*[#@]//')/g" < Info.plist \
+	    > $@/Contents/Info.plist
 	cp surf.icns $@/Contents/Resources/surf.icns
 	codesign --force --sign - $@
 
 app: surf.app
 
 clean:
-	rm -rf surf surf.plist surf.icns surf.iconset surf.app
+	cargo clean
+	rm -rf surf surf.icns surf.iconset surf.app
 
 install: surf surf.app
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
@@ -60,4 +50,4 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/surf
 	rm -rf $(DESTDIR)$(APPDIR)/surf.app
 
-.PHONY: all app clean install uninstall
+.PHONY: all surf app clean install uninstall

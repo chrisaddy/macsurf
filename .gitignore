@@ -1,6 +1,6 @@
-config.h
-surf
-surf.plist
-surf.icns
-surf.iconset/
-surf.app/
+/config.rs
+/target/
+/surf
+/surf.icns
+/surf.iconset/
+/surf.app/
