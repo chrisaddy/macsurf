@@ -102,6 +102,20 @@ define_class!(
     pub struct Buffer;
 
     impl Buffer {
+        /// The master key that protects the WebCrypto keys that pages keep
+        /// (WebKit private API). With no answer here, WebKit uses the
+        /// keychain, which can wait for a password prompt and block the page.
+        #[unsafe(method_id(_webCryptoMasterKeyForWebView:))]
+        fn webcryptokey(&self, _v: &WKWebView) -> Option<Retained<NSData>> {
+            Some(NSData::with_bytes(&store::webcryptokey()))
+        }
+
+        #[unsafe(method(_webCryptoMasterKeyForWebView:completionHandler:))]
+        fn webcryptokey_async(&self, _v: &WKWebView, done: &DynBlock<dyn Fn(*mut NSData)>) {
+            let key = NSData::with_bytes(&store::webcryptokey());
+            done.call((Retained::as_ptr(&key) as *mut _,));
+        }
+
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe(&self, _k: Option<&NSString>, _o: Option<&AnyObject>,
                    _c: Option<&NSDictionary>, _ctx: *mut c_void) {
@@ -219,6 +233,7 @@ define_class!(
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, _v: &WKWebView, _n: Option<&WKNavigation>) {
+            crate::bench::event("start", self);
             if !self.ivars().errorpage.get() {
                 self.ivars().tlserr.set(false);
             }
@@ -228,6 +243,7 @@ define_class!(
 
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, v: &WKWebView, _n: Option<&WKNavigation>) {
+            crate::bench::event("commit", self);
             self.ivars().upgraded.take();
             // A later page load is no longer the error page.
             let uri = unsafe { v.URL() }.and_then(|u| u.absoluteString());
@@ -239,6 +255,7 @@ define_class!(
 
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, _v: &WKWebView, _n: Option<&WKNavigation>) {
+            crate::bench::event("finish", self);
             if crate::bench::active() {
                 crate::bench::finished(self);
             }
@@ -256,8 +273,19 @@ define_class!(
             self.updatetitle();
         }
 
+        /// A load that failed after the page started to show.
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn did_fail_late(&self, _v: &WKWebView, _n: Option<&WKNavigation>, e: &NSError) {
+            crate::bench::event(&format!("fail {} {}", e.domain(), e.code()), self);
+            if crate::bench::active() {
+                crate::bench::finished(self);
+            }
+            self.updatetitle();
+        }
+
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn did_fail(&self, _v: &WKWebView, _n: Option<&WKNavigation>, e: &NSError) {
+            crate::bench::event(&format!("failprov {} {}", e.domain(), e.code()), self);
             let domain = e.domain().to_string();
             // Cancelled, or the load turned into a download.
             if (domain == "NSURLErrorDomain" && e.code() == -999)
@@ -625,6 +653,12 @@ impl Buffer {
                     WKAudiovisualMediaTypes::None
                 });
                 conf.preferences().setElementFullscreenEnabled(true);
+                // In bench mode, pages run in a window in the background;
+                // WebKit must not suspend them there.
+                if std::env::var_os("SURFER_BENCH").is_some() {
+                    conf.preferences().setInactiveSchedulingPolicy(
+                        objc2_web_kit::WKInactiveSchedulingPolicy::None);
+                }
                 // WebKit's list of hosts that are known to have https.
                 conf.setUpgradeKnownHostsToHTTPS(true);
                 crate::pages::register(&conf);
@@ -732,6 +766,10 @@ impl Buffer {
         let v = self.view();
         self.ivars().errorpage.set(false);
         unsafe {
+            // A new address replaces a load that is not complete.
+            if v.isLoading() {
+                v.stopLoading();
+            }
             if v.URL().is_some_and(|cur| cur.isEqual(Some(&u))) {
                 self.reload(false);
             } else if u.isFileURL() {

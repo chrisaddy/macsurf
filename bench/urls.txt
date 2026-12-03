@@ -1,9 +1,11 @@
-# Heavy and light sites for the benchmark. One uri on each line.
+# Sites for the benchmark, one uri on each line. The first uri warms up
+# the browser; bench/summary.mjs does not count it.
+https://example.com/
 https://www.cnn.com/
 https://www.theverge.com/
 https://www.bbc.com/news
-https://www.nytimes.com/
 https://www.espn.com/
-https://www.reddit.com/
+https://www.theguardian.com/international
+https://techcrunch.com/
 https://en.wikipedia.org/wiki/Web_browser
 https://github.com/rust-lang/rust

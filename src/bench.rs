@@ -4,7 +4,7 @@
 // surf loads each uri of the file in turn (one on each line) and prints the
 // timing of the page from the page's own Performance API:
 //
-//   BENCH <tab> uri <tab> {"load":ms,"fcp":ms,"req":n,"kb":n}
+//   BENCH <tab> uri <tab> {"load":ms,"dcl":ms,"fcp":ms,"req":n,"kb":n}
 //
 // The same script runs in the other browser, so the numbers compare. When
 // the list is done, surf quits.
@@ -26,7 +26,8 @@ pub const METRICS: &str = "(function(){var n=performance.getEntriesByType('navig
 var r=performance.getEntriesByType('resource');\
 var b=r.reduce(function(a,e){return a+(e.transferSize||0)},0)+(n.transferSize||0);\
 var p=performance.getEntriesByName('first-contentful-paint')[0];\
-return JSON.stringify({load:Math.round(n.loadEventEnd||0),fcp:Math.round(p?p.startTime:0),\
+return JSON.stringify({load:Math.round(n.loadEventEnd||0),dcl:Math.round(n.domContentLoadedEventEnd||0),\
+fcp:Math.round(p?p.startTime:0),\
 req:r.length+1,kb:Math.round(b/1024)})})()";
 
 struct State {
@@ -39,6 +40,13 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// With SURFER_BENCH_DEBUG, prints a navigation event of buffer b.
+pub fn event(what: &str, b: &Buffer) {
+    if std::env::var_os("SURFER_BENCH_DEBUG").is_some() {
+        eprintln!("event {what} {}", b.uri().unwrap_or_default());
+    }
 }
 
 pub fn active() -> bool {
@@ -133,6 +141,8 @@ pub fn finished(b: &Buffer) {
             println!("BENCH\t{uri}\t{json}");
             next();
         });
-        unsafe { b.view().evaluateJavaScript_completionHandler(&ns(METRICS), Some(&done)) };
+        // SURFER_BENCH_JS replaces the metrics script, to look into a page.
+        let js = std::env::var("SURFER_BENCH_JS").unwrap_or_else(|_| METRICS.to_string());
+        unsafe { b.view().evaluateJavaScript_completionHandler(&ns(&js), Some(&done)) };
     });
 }

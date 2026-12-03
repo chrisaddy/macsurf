@@ -11,7 +11,8 @@ const METRICS = "(function(){var n=performance.getEntriesByType('navigation')[0]
   "var r=performance.getEntriesByType('resource');" +
   "var b=r.reduce(function(a,e){return a+(e.transferSize||0)},0)+(n.transferSize||0);" +
   "var p=performance.getEntriesByName('first-contentful-paint')[0];" +
-  "return JSON.stringify({load:Math.round(n.loadEventEnd||0),fcp:Math.round(p?p.startTime:0)," +
+  "return JSON.stringify({load:Math.round(n.loadEventEnd||0),dcl:Math.round(n.domContentLoadedEventEnd||0)," +
+  "fcp:Math.round(p?p.startTime:0)," +
   "req:r.length+1,kb:Math.round(b/1024)})})()";
 const uris = readFileSync(process.argv[2], 'utf8').split('\n')
   .map(l => l.trim()).filter(l => l && !l.startsWith('#'));
@@ -19,7 +20,8 @@ const profile = mkdtempSync(join(tmpdir(), 'chrome-bench-'));
 const port = 9300 + Math.floor(Math.random() * 500);
 const chrome = spawn(CHROME, [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-  '--headless=new', '--window-size=1400,900', 'about:blank'], { stdio: 'ignore' });
+  // With a window: headless Chrome gets bot checks on some sites.
+  '--window-size=1400,900', 'about:blank'], { stdio: 'ignore' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 let target;

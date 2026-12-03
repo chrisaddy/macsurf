@@ -66,6 +66,26 @@ fn writeprivate(path: &str, data: &str) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
+/// The WebCrypto master key of surfer: 16 random bytes in
+/// ~/.surfer/webcrypto.key (0600), made the first time.
+pub fn webcryptokey() -> Vec<u8> {
+    let path = untilde("~/.surfer/webcrypto.key");
+    if let Ok(k) = fs::read(&path) {
+        if k.len() == 16 {
+            return k;
+        }
+    }
+    let mut k = vec![0u8; 16];
+    unsafe { libc::arc4random_buf(k.as_mut_ptr().cast(), k.len()) };
+    mkdir(&path);
+    let r = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600)
+        .open(&path).and_then(|mut f| f.write_all(&k));
+    if let Err(e) = r {
+        eprintln!("surfer: {path}: {e}");
+    }
+    k
+}
+
 /// Copies the files of surf (~/.surf) to ~/.surfer the first time that
 /// surfer starts. The old files stay, for the old program.
 pub fn migrate() {
